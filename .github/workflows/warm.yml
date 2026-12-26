@@ -1,7 +1,7 @@
 name: warm-usage-windows
 
-# Keeps the rolling 5-hour usage windows for Claude Code (Pro/Max subscription)
-# and Codex (ChatGPT subscription) CONTINUOUSLY warm by re-sending one throwaway
+# Keeps the rolling 5-hour usage window for Codex (ChatGPT subscription)
+# warm by re-sending one throwaway
 # prompt every ~5 hours, around the clock.
 #
 # Why continuous, not once-a-day: the 5h window starts on the first message and
@@ -13,7 +13,6 @@ name: warm-usage-windows
 # messages per provider per day.
 #
 # Auth: subscription OAuth tokens only, NO API keys.
-#   - Claude: CLAUDE_CODE_OAUTH_TOKEN  (from `claude setup-token`)
 #   - Codex:  CODEX_AUTH_JSON          (contents of ~/.codex/auth.json after `codex login`)
 #
 # Scheduling mechanics:
@@ -71,113 +70,9 @@ env:
   MIN_REWARM_SECONDS: "3600"
   # Pinned CLI versions - last verified working. Bump intentionally, not
   # silently via an unpinned `npm install -g <pkg>@latest`.
-  CLAUDE_CLI_VERSION: "2.1.205"
   CODEX_CLI_VERSION: "0.144.1"   # gpt-5.6-sol needs >= 0.144
 
 jobs:
-  # --------------------------------------------------------------------------
-  # Claude Code — uses your Pro/Max subscription via OAuth token. Solid path.
-  # --------------------------------------------------------------------------
-  warm-claude:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Check if a window is already running
-        id: check
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: |
-          send=""
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "Manual run - sending regardless of window state."
-            send=true
-          fi
-
-          now=$(date +%s)
-          last=$(cat .state/claude-last-warm.txt 2>/dev/null || echo 0)
-          # Legacy state files stored a YYYY-MM-DD date; treat anything
-          # non-numeric as "never warmed".
-          case "$last" in (''|*[!0-9]*) last=0 ;; esac
-          elapsed=$(( now - last ))
-
-          # Primary gate: the account's real usage meter. It knows about
-          # windows started from ANY device, not just our own sends.
-          if [ -z "$send" ]; then
-            usage=$(curl -sf --max-time 30 https://api.anthropic.com/api/oauth/usage \
-              -H "Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN" \
-              -H "anthropic-beta: oauth-2025-04-20" || true)
-            if printf '%s' "$usage" | jq -e '.five_hour' >/dev/null 2>&1; then
-              resets_at=$(printf '%s' "$usage" | jq -r '.five_hour.resets_at // empty')
-              case "$resets_at" in
-                ('') reset_epoch=0 ;;
-                (*[!0-9]*) reset_epoch=$(date -u -d "$resets_at" +%s 2>/dev/null || echo 0) ;;
-                (*) reset_epoch=$resets_at ;;
-              esac
-              if [ "$reset_epoch" -gt "$now" ]; then
-                echo "Live meter: window active until $resets_at - skipping."
-                send=false
-              elif [ "$elapsed" -lt "$MIN_REWARM_SECONDS" ]; then
-                echo "Live meter says cold but we sent ${elapsed}s ago - skipping (safety floor)."
-                send=false
-              else
-                echo "Live meter: no active window - warming."
-                send=true
-              fi
-            else
-              echo "Live meter unavailable - falling back to state file."
-            fi
-          fi
-
-          # Fallback gate: our own last-send timestamp.
-          if [ -z "$send" ]; then
-            if [ "$elapsed" -lt "$WARM_INTERVAL_SECONDS" ]; then
-              echo "State file: warmed ${elapsed}s ago (< ${WARM_INTERVAL_SECONDS}s) - skipping."
-              send=false
-            else
-              echo "State file: last warm ${elapsed}s ago - warming."
-              send=true
-            fi
-          fi
-          echo "send=$send" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/setup-node@v4
-        if: steps.check.outputs.send == 'true'
-        with:
-          node-version: "20"
-
-      - name: Install Claude Code CLI
-        if: steps.check.outputs.send == 'true'
-        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}"
-
-      - name: Send warm-up prompt
-        if: steps.check.outputs.send == 'true'
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: |
-          for i in 1 2 3; do
-            claude -p "hi" --model claude-haiku-4-5-20251001 && exit 0
-            echo "Attempt $i failed, retrying in 10s..."
-            sleep 10
-          done
-          echo "All 3 attempts failed."
-          exit 1
-
-      - name: Record warm timestamp
-        if: steps.check.outputs.send == 'true'
-        run: |
-          mkdir -p .state
-          date +%s > .state/claude-last-warm.txt
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .state/claude-last-warm.txt
-          git commit -m "chore: warm claude $(TZ='America/Chicago' date '+%F %H:%M %Z')" || exit 0
-          for i in 1 2 3; do
-            git pull --rebase --autostash && git push && break
-            sleep $((RANDOM % 5 + 1))
-          done
 
   # --------------------------------------------------------------------------
   # Codex — uses your ChatGPT subscription via restored auth.json.
@@ -216,6 +111,10 @@ jobs:
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
+          if [ -z "$CODEX_AUTH_JSON" ]; then
+            echo "CODEX_AUTH_JSON is not configured."
+            exit 1
+          fi
           mkdir -p "$HOME/.codex"
           printf '%s' "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json"
           chmod 600 "$HOME/.codex/auth.json"
@@ -330,7 +229,7 @@ jobs:
   # anyone polling Actions. Once things succeed again, auto-close it.
   # --------------------------------------------------------------------------
   notify:
-    needs: [warm-claude, warm-codex]
+    needs: [warm-codex]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
@@ -339,26 +238,16 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      CLAUDE_FAILED: ${{ needs.warm-claude.result == 'failure' }}
       CODEX_FAILED: ${{ needs.warm-codex.result == 'failure' }}
     steps:
       - name: Open or update failure issue
-        if: env.CLAUDE_FAILED == 'true' || env.CODEX_FAILED == 'true'
+        if: env.CODEX_FAILED == 'true'
         run: |
           title="Warm-up needs attention"
           existing=$(gh issue list --repo "$REPO" --state open --json number,title \
             --jq '[.[] | select(.title=="'"$title"'")][0].number // empty')
 
           body="Automated warm-up failed after 3 retries. Failed run: $RUN_URL"$'\n\n'
-
-          if [ "$CLAUDE_FAILED" = "true" ]; then
-            body+="### Claude"$'\n'
-            body+='Likely an expired/revoked OAuth token. Fix (run in your own terminal):'$'\n'
-            body+='```bash'$'\n'
-            body+='claude setup-token'$'\n'
-            body+="gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo $REPO"$'\n'
-            body+='```'$'\n\n'
-          fi
 
           if [ "$CODEX_FAILED" = "true" ]; then
             body+="### Codex"$'\n'
@@ -370,7 +259,7 @@ jobs:
             body+='**Do NOT run `codex login` again afterwards.** OpenAI issues one refresh-token family per account, so a second login revokes the token you just uploaded and CI fails with `token_revoked`. Upload the auth.json from your most recent login, then leave it alone.'$'\n\n'
           fi
 
-          body+="This issue will auto-close the next time both jobs succeed."
+          body+="This issue will auto-close the next time the Codex job succeeds."
 
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$REPO" --body "$body"
@@ -379,7 +268,7 @@ jobs:
           fi
 
       - name: Close resolved failure issue
-        if: env.CLAUDE_FAILED == 'false' && env.CODEX_FAILED == 'false'
+        if: env.CODEX_FAILED == 'false'
         run: |
           title="Warm-up needs attention"
           existing=$(gh issue list --repo "$REPO" --state open --json number,title \
@@ -391,12 +280,12 @@ jobs:
 
   # --------------------------------------------------------------------------
   # Heartbeat — keeps the repo "active" so GitHub never auto-disables the
-  # schedule after 60 idle days, even if both warm jobs are failing.
+  # schedule after 60 idle days, even if the warm job is failing.
   # Committing on every trigger would be 48 commits/day of noise, so it
   # commits at most once per calendar day.
   # --------------------------------------------------------------------------
   heartbeat:
-    needs: [warm-claude, warm-codex]
+    needs: [warm-codex]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
